@@ -16,6 +16,8 @@ So it captures a window while you hold the button, splits the stream into bursts
 that REPEATS - that cluster is almost certainly your remote. It writes the
 cleanest representative burst to a file you can replay directly.
 
+GPIO LIBRARY: pigpio (daemon must be running: `sudo pigpiod`).
+
 ETHICS / SCOPE: same as the rest of the project - only devices a team member
 owns, in the contained lab.
 
@@ -35,7 +37,7 @@ import json
 import sys
 import time
 
-import lgpio
+import pigpio
 
 from cc1101 import CC1101
 
@@ -47,14 +49,12 @@ BURST_GAP_US = 8000     # a quiet stretch >= this ends a burst
 MIN_BURST_PULSES = 16   # a real remote frame has many edges; ignore tiny bursts
 
 
-def open_chip():
-    for chip in (0, 4):
-        try:
-            return lgpio.gpiochip_open(chip)
-        except lgpio.error:
-            continue
-    print("[!] Could not open a GPIO chip (tried gpiochip0 and gpiochip4).")
-    sys.exit(1)
+def connect_pigpio():
+    pi = pigpio.pi()
+    if not pi.connected:
+        print("[!] Can't reach the pigpio daemon. Start it with: sudo pigpiod")
+        sys.exit(1)
+    return pi
 
 
 def record_window(freq, seconds):
@@ -64,22 +64,22 @@ def record_window(freq, seconds):
     radio.set_frequency(freq)
     radio.receive_mode()
 
-    h = open_chip()
-    lgpio.gpio_claim_alert(h, GDO0, lgpio.BOTH_EDGES)
+    pi = connect_pigpio()
+    pi.set_mode(GDO0, pigpio.INPUT)
 
     edges = []
-    state = {"last_ns": None, "last_level": None}
+    state = {"last_tick": None, "last_level": None}
 
-    def on_edge(chip, gpio, level, tick_ns):
-        if level > 1:
+    def on_edge(gpio, level, tick):
+        if level == pigpio.TIMEOUT:
             return
-        if state["last_ns"] is not None:
-            dur_us = (tick_ns - state["last_ns"]) // 1000
+        if state["last_tick"] is not None:
+            dur_us = pigpio.tickDiff(state["last_tick"], tick)
             edges.append((state["last_level"], dur_us))
-        state["last_ns"] = tick_ns
+        state["last_tick"] = tick
         state["last_level"] = level
 
-    cb = lgpio.callback(h, GDO0, lgpio.BOTH_EDGES, on_edge)
+    cb = pi.callback(GDO0, pigpio.EITHER_EDGE, on_edge)
     print(f"[*] Listening {seconds}s on {freq} MHz - HOLD/press your remote now...")
     try:
         time.sleep(seconds)
@@ -87,9 +87,9 @@ def record_window(freq, seconds):
         pass
     finally:
         cb.cancel()
-        lgpio.gpiochip_close(h)
         radio.idle()
         radio.close()
+        pi.stop()
     return edges
 
 
@@ -97,8 +97,7 @@ def split_bursts(edges):
     """Split the edge stream into bursts on long quiet gaps."""
     bursts, cur = [], []
     for level, dur in edges:
-        # A long LOW stretch is the gap between repeated frames.
-        if level == 0 and dur >= BURST_GAP_US:
+        if level == 0 and dur >= BURST_GAP_US:  # long LOW = gap between frames
             if len(cur) >= MIN_BURST_PULSES:
                 bursts.append(cur)
             cur = []
@@ -106,20 +105,12 @@ def split_bursts(edges):
         if MIN_PULSE_US <= dur <= MAX_PULSE_US:
             cur.append([level, dur])
         else:
-            # An out-of-range pulse (glitch/overlong) breaks the burst.
             if len(cur) >= MIN_BURST_PULSES:
                 bursts.append(cur)
             cur = []
     if len(cur) >= MIN_BURST_PULSES:
         bursts.append(cur)
     return bursts
-
-
-def signature(burst):
-    """A coarse fingerprint so near-identical repeats group together:
-    (pulse count, total duration rounded to ~5%)."""
-    total = sum(p[1] for p in burst)
-    return (len(burst), round(total / max(total, 1) and total, -2) // 100)
 
 
 def cluster(bursts):
@@ -129,12 +120,11 @@ def cluster(bursts):
         n, total = len(b), sum(p[1] for p in b)
         placed = False
         for g in groups:
-            gn, gtot = g["n"], g["total"]
-            if abs(n - gn) <= 2 and abs(total - gtot) <= 0.12 * gtot:
+            if abs(n - g["n"]) <= 2 and abs(total - g["total"]) <= 0.12 * g["total"]:
                 g["members"].append(b)
-                # keep running averages for stable matching
-                g["n"] = (gn * (len(g["members"]) - 1) + n) // len(g["members"])
-                g["total"] = (gtot * (len(g["members"]) - 1) + total) // len(g["members"])
+                m = len(g["members"])
+                g["n"] = (g["n"] * (m - 1) + n) // m
+                g["total"] = (g["total"] * (m - 1) + total) // m
                 placed = True
                 break
         if not placed:
@@ -156,7 +146,6 @@ def scan(outfile, freq, seconds):
         sys.exit(1)
 
     groups = cluster(bursts)
-    # The remote's frame repeats, so rank by how many near-identical copies we saw.
     groups.sort(key=lambda g: len(g["members"]), reverse=True)
 
     print(f"\n[+] {len(edges)} edges -> {len(bursts)} bursts -> {len(groups)} distinct shapes\n")
@@ -169,22 +158,19 @@ def scan(outfile, freq, seconds):
         print("\n[!] Nothing repeated. The strongest sign of your remote is a shape")
         print("    that appears several times. Re-run and PRESS REPEATEDLY during")
         print("    the window so your frame repeats and rises to the top.")
-        print("    (A single non-repeating burst is probably not your remote.)")
         sys.exit(1)
 
-    # Save the longest member of the winning cluster (most complete capture).
-    rep = max(best["members"], key=len)
+    rep = max(best["members"], key=len)  # longest member = most complete capture
     with open(outfile, "w") as fh:
         json.dump({"freq_mhz": freq, "pulses": rep}, fh)
 
     print(f"\n[+] Winner: rank 0 - repeated {len(best['members'])}x, {len(rep)} pulses.")
     print(f"    Saved to {outfile}. Replay it with:")
     print(f"      python3 subghz_capture_replay.py replay {outfile}")
-    print("    If that's the wrong one, re-run and the repeated shape should win.")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Find your remote in a noisy band")
+    ap = argparse.ArgumentParser(description="Find your remote in a noisy band (pigpio)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     ps = sub.add_parser("scan")
     ps.add_argument("file")

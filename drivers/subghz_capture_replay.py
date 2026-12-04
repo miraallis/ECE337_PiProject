@@ -2,40 +2,33 @@
 """
 subghz_capture_replay.py - capture and replay OOK sub-GHz signals with the CC1101.
 
-Part of the ECE337 Pi signal multi-tool. This is the garage-remote demo:
-capture the raw on/off-keyed pulse train from a remote you own, then replay it.
+Part of the ECE337 Pi signal multi-tool. This is the garage-remote / fixed-code
+demo: capture the raw on/off-keyed pulse train from a device you own, then
+replay it.
 
-    - Fixed-code remote  -> replay reproduces the same code -> receiver reacts.
-    - Rolling-code remote -> replay sends a stale code       -> receiver ignores it.
+    - Fixed-code device  (outlet remote, doorbell, old garage): replay reproduces
+      the code -> the device reacts. The "it works" demo.
+    - Rolling-code device (modern garage, car fob): replay sends a stale code ->
+      the device ignores it. That failure IS the defense demonstration.
 
-That success/failure contrast IS the experiment. A replay that fails on a
-rolling-code device is a correct result, not a bug: it demonstrates the defense.
+ETHICS / SCOPE: capture and replay ONLY against devices a team member owns, in
+the contained lab. No transmitting on devices you don't own; no attempts to
+defeat rolling-code / challenge-response systems (relay, amplification, jamming
+are out of scope). The goal is to measure and document.
 
-ETHICS / SCOPE: capture and replay ONLY against devices a team member owns
-(your own garage opener, your own test remote) in the contained lab. Do not
-transmit on a neighbour's opener, a car, or any device you do not own - that is
-outside the project waiver and can be illegal. Never attempt to defeat a
-rolling-code system (jam-and-capture, relay, amplification are out of scope).
-
-GPIO LIBRARY: this uses lgpio, the GPIO library that ships with Raspberry Pi OS
-(Debian Trixie/Bookworm). The older pigpio is NOT available on Trixie - if a
-tutorial tells you to install pigpio, ignore it; lgpio is the supported path.
+GPIO LIBRARY: this uses pigpio, whose DMA-timed waveforms give the most reliable
+replay. The pigpio daemon must be running:
+    sudo pigpiod                       # or: sudo systemctl start pigpiod
+(If pigpio isn't installed on your OS, it can be built from source - see README.)
 
 HOW IT WORKS: in asynchronous serial mode the CC1101 is just the radio front end
 (see cc1101.py). GDO0 (Pi GPIO25, pin 22) is the data line: during CAPTURE the Pi
 reads it (the CC1101 mirrors the demodulated signal onto it), and during REPLAY
 the Pi drives it (the CC1101 transmits whatever the Pi puts there).
 
-Capture uses lgpio edge alerts with nanosecond timestamps - precise and reliable.
-Replay drives the line in a tight busy-wait loop timed with perf_counter_ns().
-Python replay timing has some jitter; for slow fixed-code remotes (~250-500 us
-pulses) it is usually good enough. If a known-fixed-code replay is flaky, see the
-note at the bottom of this file.
-
-Setup on the Pi (Trixie):
-    sudo apt install python3-lgpio    # usually already present
+Setup on the Pi:
+    sudo pigpiod
     pip3 install spidev
-    # NO daemon to start - lgpio needs none.
 
 Usage:
     python3 subghz_capture_replay.py capture code.json [--freq 433.92]
@@ -43,36 +36,32 @@ Usage:
 """
 
 import argparse
-import gc
 import json
 import sys
 import time
 
-import lgpio
+import pigpio
 
 from cc1101 import CC1101
 
 GDO0 = 25  # BCM numbering -> physical pin 22
 
-# Capture tuning. Pulses shorter than this (noise glitches) are dropped.
 MIN_PULSE_US = 80
+END_IDLE_LOOPS = 3     # ~600 ms of no new edges = burst over
 MAX_PULSES = 5000
 
 
-def open_chip():
-    """Open the Pi's GPIO chip. Pi 4 on Trixie is usually gpiochip0; some
-    kernels expose the header as gpiochip4. Try 0, then 4."""
-    for chip in (0, 4):
-        try:
-            return lgpio.gpiochip_open(chip), chip
-        except lgpio.error:
-            continue
-    print("[!] Could not open a GPIO chip (tried gpiochip0 and gpiochip4).")
-    sys.exit(1)
+def connect_pigpio():
+    pi = pigpio.pi()
+    if not pi.connected:
+        print("[!] Can't reach the pigpio daemon. Start it with:")
+        print("    sudo pigpiod")
+        sys.exit(1)
+    return pi
 
 
 def capture(outfile, freq):
-    """Record the OOK pulse train from a remote into a JSON file.
+    """Record the OOK pulse train from a device into a JSON file.
 
     Stores a list of [level, duration_us] pairs - the raw timing of the signal,
     which is all a fixed-code replay needs.
@@ -82,24 +71,23 @@ def capture(outfile, freq):
     radio.set_frequency(freq)
     radio.receive_mode()
 
-    h, _ = open_chip()
-    lgpio.gpio_claim_alert(h, GDO0, lgpio.BOTH_EDGES)
+    pi = connect_pigpio()
+    pi.set_mode(GDO0, pigpio.INPUT)
 
     pulses = []
-    state = {"last_ns": None, "last_level": None}
+    state = {"last_tick": None, "last_level": None}
 
-    def on_edge(chip, gpio, level, tick_ns):
-        # level is 0 or 1 (2 = watchdog/timeout, ignore).
-        if level > 1:
+    def on_edge(gpio, level, tick):
+        if level == pigpio.TIMEOUT:
             return
-        if state["last_ns"] is not None:
-            dur_us = (tick_ns - state["last_ns"]) // 1000
-            if dur_us >= MIN_PULSE_US and len(pulses) < MAX_PULSES:
-                pulses.append([state["last_level"], dur_us])
-        state["last_ns"] = tick_ns
+        if state["last_tick"] is not None:
+            dur = pigpio.tickDiff(state["last_tick"], tick)  # microseconds
+            if dur >= MIN_PULSE_US and len(pulses) < MAX_PULSES:
+                pulses.append([state["last_level"], dur])
+        state["last_tick"] = tick
         state["last_level"] = level
 
-    cb = lgpio.callback(h, GDO0, lgpio.BOTH_EDGES, on_edge)
+    cb = pi.callback(GDO0, pigpio.EITHER_EDGE, on_edge)
 
     print(f"[*] Listening on {freq} MHz. Press your remote once or twice...")
     print("    (Ctrl-C to stop early.)")
@@ -109,7 +97,7 @@ def capture(outfile, freq):
             time.sleep(0.2)
             if len(pulses) == last_count and last_count > 0:
                 idle_loops += 1
-                if idle_loops >= 3:  # ~600 ms with no new edges -> done
+                if idle_loops >= END_IDLE_LOOPS:
                     break
             else:
                 idle_loops = 0
@@ -118,9 +106,9 @@ def capture(outfile, freq):
         pass
     finally:
         cb.cancel()
-        lgpio.gpiochip_close(h)
         radio.idle()
         radio.close()
+        pi.stop()
 
     if not pulses:
         print("[!] No signal captured. Check: remote battery, correct frequency")
@@ -134,7 +122,10 @@ def capture(outfile, freq):
 
 
 def replay(infile, freq, repeat):
-    """Replay a captured pulse train by driving GDO0 while the CC1101 transmits."""
+    """Replay a captured pulse train by driving GDO0 while the CC1101 transmits.
+
+    Uses a pigpio DMA waveform, so pulse timing is hardware-accurate.
+    """
     with open(infile) as fh:
         data = json.load(fh)
     pulses = data["pulses"]
@@ -144,31 +135,36 @@ def replay(infile, freq, repeat):
     radio.configure_ook()
     radio.set_frequency(freq)
 
-    h, _ = open_chip()
-    lgpio.gpio_claim_output(h, GDO0, 0)
+    pi = connect_pigpio()
+    pi.set_mode(GDO0, pigpio.OUTPUT)
+    pi.write(GDO0, 0)
+
+    # Build one DMA waveform from the captured pulse timings.
+    pi.wave_clear()
+    wf = []
+    for level, dur in pulses:
+        if level:
+            wf.append(pigpio.pulse(1 << GDO0, 0, dur))   # GDO0 high for dur us
+        else:
+            wf.append(pigpio.pulse(0, 1 << GDO0, dur))   # GDO0 low for dur us
+    pi.wave_add_generic(wf)
+    wave_id = pi.wave_create()
 
     print(f"[*] Transmitting on {freq} MHz, {repeat}x...")
     radio.transmit_mode()
-
-    # Busy-wait playback. Disable the garbage collector during a burst so a
-    # collection pause doesn't stretch a pulse and corrupt the timing.
-    gc.disable()
     try:
         for i in range(repeat):
-            for level, dur_us in pulses:
-                lgpio.gpio_write(h, GDO0, level)
-                end = time.perf_counter_ns() + dur_us * 1000
-                while time.perf_counter_ns() < end:
-                    pass  # tight spin - most accurate timing Python can manage
-            lgpio.gpio_write(h, GDO0, 0)
+            pi.wave_send_once(wave_id)
+            while pi.wave_tx_busy():
+                time.sleep(0.001)
+            pi.write(GDO0, 0)
             time.sleep(0.25)  # inter-burst gap, like a real remote
             print(f"    sent {i + 1}/{repeat}")
     finally:
-        gc.enable()
-        lgpio.gpio_write(h, GDO0, 0)
-        lgpio.gpiochip_close(h)
+        pi.wave_delete(wave_id)
         radio.idle()
         radio.close()
+        pi.stop()
 
     print("[+] Replay done.")
     print("    Fixed-code device: it should have reacted. Rolling-code device:")
@@ -176,7 +172,7 @@ def replay(infile, freq, repeat):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="CC1101 OOK capture/replay (lgpio)")
+    ap = argparse.ArgumentParser(description="CC1101 OOK capture/replay (pigpio)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pc = sub.add_parser("capture")
@@ -197,13 +193,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# ---------------------------------------------------------------------------
-# If a KNOWN fixed-code replay is unreliable (captures fine, but the device
-# doesn't react on replay), it's almost always timing jitter in the busy-wait
-# loop under OS scheduling. Options, in order of effort:
-#   1. Run with higher priority:   sudo chrt -f 50 python3 subghz_capture_replay.py replay code.json
-#   2. Pin to one core:            sudo taskset -c 3 python3 ... (keeps core 3 free for the spin loop)
-#   3. Increase --repeat so at least one clean burst lands in the receiver window.
-# These are worth trying before concluding a device is rolling-code.
-# ---------------------------------------------------------------------------

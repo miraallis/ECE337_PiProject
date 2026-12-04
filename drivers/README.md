@@ -22,13 +22,19 @@ systems. The goal is to measure and document, not to gain entry.
 
 ```bash
 sudo raspi-config                        # Interface Options -> enable SPI and I2C
-sudo apt install python3-lgpio           # usually already present on Trixie
+sudo pigpiod                             # start the pigpio daemon
 pip3 install -r requirements.txt
 ```
 
-> **Do not install pigpio.** On Debian Trixie (the current Pi OS base) pigpio
-> isn't packaged and doesn't work with the kernel. The sub-GHz driver uses
-> `lgpio`, which ships with the OS and needs no daemon.
+> **pigpio must be installed and `pigpiod` running** for the sub-GHz tools. If
+> `apt install pigpio` reports "no installation candidate" (e.g. on Debian
+> Trixie), build it from source:
+> ```bash
+> sudo apt install -y git make gcc python3-setuptools python3-dev
+> git clone https://github.com/joan2937/pigpio && cd pigpio
+> make && sudo make install
+> sudo pigpiod
+> ```
 
 ## Bring-up order (test one module at a time)
 
@@ -62,10 +68,14 @@ PN532 (I2C mode): VCC→pin17, GND→pin9, SDA→pin3, SCL→pin5.
 ## Notes / gotchas
 
 - **CC1101 timing is the hard part.** Capture/replay depends on microsecond GPIO
-  timing, which is why it uses `pigpio` (the daemon must be running). If a
-  captured code won't replay, first confirm the frequency (315 vs 433.92 MHz),
-  then check that the capture actually recorded a clean burst (open the JSON —
-  you should see a few dozen to a few hundred pulses, not two).
+  timing, handled by pigpio (capture via edge callbacks, replay via DMA
+  waveforms — hardware-accurate). The `pigpiod` daemon must be running
+  (`sudo pigpiod`). If a captured code won't replay, first confirm the frequency
+  (315 vs 433.92 MHz), then check that the capture recorded a clean burst (open
+  the JSON — you should see a few dozen to a few hundred pulses, not two).
+- **Too many signals / can't find yours?** Use `signal_finder.py` — it captures a
+  window while you hold the remote and reports the burst shape that *repeats*
+  (your remote resends its frame several times per press; noise doesn't).
 - **Rolling-code replay is supposed to fail.** Don't "fix" it — record the
   failure; it's the defense demonstration.
 - **PN532 clone only works onto UID-changeable "magic" tags.** Factory tags have
