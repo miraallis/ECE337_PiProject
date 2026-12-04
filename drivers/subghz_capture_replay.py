@@ -17,20 +17,25 @@ transmit on a neighbour's opener, a car, or any device you do not own - that is
 outside the project waiver and can be illegal. Never attempt to defeat a
 rolling-code system (jam-and-capture, relay, amplification are out of scope).
 
-WHY pigpio: capture and replay are really GPIO-timing jobs (the CC1101 just acts
-as the radio front-end in asynchronous serial mode - see cc1101.py). Plain
-Python GPIO sampling is too jittery for clean ~250-500 us OOK pulses. pigpio
-timestamps edges and replays waveforms with microsecond precision, which is what
-makes a captured garage code actually reproducible.
+GPIO LIBRARY: this uses lgpio, the GPIO library that ships with Raspberry Pi OS
+(Debian Trixie/Bookworm). The older pigpio is NOT available on Trixie - if a
+tutorial tells you to install pigpio, ignore it; lgpio is the supported path.
 
-GDO0 (Pi GPIO25, pin 22) is the data line: the Pi READS it during capture
-(CC1101 in RX mirrors the demodulated signal onto it) and DRIVES it during
-replay (CC1101 in async TX transmits whatever the Pi puts on it).
+HOW IT WORKS: in asynchronous serial mode the CC1101 is just the radio front end
+(see cc1101.py). GDO0 (Pi GPIO25, pin 22) is the data line: during CAPTURE the Pi
+reads it (the CC1101 mirrors the demodulated signal onto it), and during REPLAY
+the Pi drives it (the CC1101 transmits whatever the Pi puts there).
 
-Setup on the Pi:
-    sudo apt install pigpio python3-pigpio
-    sudo systemctl enable --now pigpiod      # start the pigpio daemon
+Capture uses lgpio edge alerts with nanosecond timestamps - precise and reliable.
+Replay drives the line in a tight busy-wait loop timed with perf_counter_ns().
+Python replay timing has some jitter; for slow fixed-code remotes (~250-500 us
+pulses) it is usually good enough. If a known-fixed-code replay is flaky, see the
+note at the bottom of this file.
+
+Setup on the Pi (Trixie):
+    sudo apt install python3-lgpio    # usually already present
     pip3 install spidev
+    # NO daemon to start - lgpio needs none.
 
 Usage:
     python3 subghz_capture_replay.py capture code.json [--freq 433.92]
@@ -38,30 +43,32 @@ Usage:
 """
 
 import argparse
+import gc
 import json
 import sys
 import time
 
-import pigpio
+import lgpio
 
 from cc1101 import CC1101
 
-GDO0_GPIO = 25  # BCM numbering -> physical pin 22
+GDO0 = 25  # BCM numbering -> physical pin 22
 
-# Capture tuning. Pulses shorter than this (noise glitches) are dropped; a gap
-# longer than this ends the capture (the remote stopped transmitting).
+# Capture tuning. Pulses shorter than this (noise glitches) are dropped.
 MIN_PULSE_US = 80
-END_GAP_US = 15000  # 15 ms of silence = end of the burst
 MAX_PULSES = 5000
 
 
-def _require_pigpio():
-    pi = pigpio.pi()
-    if not pi.connected:
-        print("[!] Can't reach the pigpio daemon. Start it with:")
-        print("    sudo systemctl enable --now pigpiod")
-        sys.exit(1)
-    return pi
+def open_chip():
+    """Open the Pi's GPIO chip. Pi 4 on Trixie is usually gpiochip0; some
+    kernels expose the header as gpiochip4. Try 0, then 4."""
+    for chip in (0, 4):
+        try:
+            return lgpio.gpiochip_open(chip), chip
+        except lgpio.error:
+            continue
+    print("[!] Could not open a GPIO chip (tried gpiochip0 and gpiochip4).")
+    sys.exit(1)
 
 
 def capture(outfile, freq):
@@ -75,31 +82,29 @@ def capture(outfile, freq):
     radio.set_frequency(freq)
     radio.receive_mode()
 
-    pi = _require_pigpio()
-    pi.set_mode(GDO0_GPIO, pigpio.INPUT)
+    h, _ = open_chip()
+    lgpio.gpio_claim_alert(h, GDO0, lgpio.BOTH_EDGES)
 
     pulses = []
-    state = {"last_tick": None, "last_level": pi.read(GDO0_GPIO)}
+    state = {"last_ns": None, "last_level": None}
 
-    def on_edge(gpio, level, tick):
-        if level == pigpio.TIMEOUT:
+    def on_edge(chip, gpio, level, tick_ns):
+        # level is 0 or 1 (2 = watchdog/timeout, ignore).
+        if level > 1:
             return
-        if state["last_tick"] is not None:
-            # pigpio ticks are microseconds; subtraction handles 32-bit wrap.
-            dur = pigpio.tickDiff(state["last_tick"], tick)
-            if dur >= MIN_PULSE_US:
-                pulses.append([state["last_level"], dur])
-        state["last_tick"] = tick
+        if state["last_ns"] is not None:
+            dur_us = (tick_ns - state["last_ns"]) // 1000
+            if dur_us >= MIN_PULSE_US and len(pulses) < MAX_PULSES:
+                pulses.append([state["last_level"], dur_us])
+        state["last_ns"] = tick_ns
         state["last_level"] = level
 
-    cb = pi.callback(GDO0_GPIO, pigpio.EITHER_EDGE, on_edge)
+    cb = lgpio.callback(h, GDO0, lgpio.BOTH_EDGES, on_edge)
 
     print(f"[*] Listening on {freq} MHz. Press your remote once or twice...")
     print("    (Ctrl-C to stop early.)")
     try:
-        # Wait until we've seen a burst followed by a long gap of silence.
-        last_count = 0
-        idle_loops = 0
+        last_count, idle_loops = 0, 0
         while len(pulses) < MAX_PULSES:
             time.sleep(0.2)
             if len(pulses) == last_count and last_count > 0:
@@ -113,9 +118,9 @@ def capture(outfile, freq):
         pass
     finally:
         cb.cancel()
+        lgpio.gpiochip_close(h)
         radio.idle()
         radio.close()
-        pi.stop()
 
     if not pulses:
         print("[!] No signal captured. Check: remote battery, correct frequency")
@@ -139,36 +144,31 @@ def replay(infile, freq, repeat):
     radio.configure_ook()
     radio.set_frequency(freq)
 
-    pi = _require_pigpio()
-    pi.set_mode(GDO0_GPIO, pigpio.OUTPUT)
-    pi.write(GDO0_GPIO, 0)
-
-    # Build one pigpio waveform from the captured pulse timings.
-    pi.wave_clear()
-    wf = []
-    for level, dur in pulses:
-        if level:
-            wf.append(pigpio.pulse(1 << GDO0_GPIO, 0, dur))      # GDO0 high
-        else:
-            wf.append(pigpio.pulse(0, 1 << GDO0_GPIO, dur))      # GDO0 low
-    pi.wave_add_generic(wf)
-    wave_id = pi.wave_create()
+    h, _ = open_chip()
+    lgpio.gpio_claim_output(h, GDO0, 0)
 
     print(f"[*] Transmitting on {freq} MHz, {repeat}x...")
     radio.transmit_mode()
+
+    # Busy-wait playback. Disable the garbage collector during a burst so a
+    # collection pause doesn't stretch a pulse and corrupt the timing.
+    gc.disable()
     try:
         for i in range(repeat):
-            pi.wave_send_once(wave_id)
-            while pi.wave_tx_busy():
-                time.sleep(0.001)
-            pi.write(GDO0_GPIO, 0)
+            for level, dur_us in pulses:
+                lgpio.gpio_write(h, GDO0, level)
+                end = time.perf_counter_ns() + dur_us * 1000
+                while time.perf_counter_ns() < end:
+                    pass  # tight spin - most accurate timing Python can manage
+            lgpio.gpio_write(h, GDO0, 0)
             time.sleep(0.25)  # inter-burst gap, like a real remote
             print(f"    sent {i + 1}/{repeat}")
     finally:
-        pi.wave_delete(wave_id)
+        gc.enable()
+        lgpio.gpio_write(h, GDO0, 0)
+        lgpio.gpiochip_close(h)
         radio.idle()
         radio.close()
-        pi.stop()
 
     print("[+] Replay done.")
     print("    Fixed-code device: it should have reacted. Rolling-code device:")
@@ -176,7 +176,7 @@ def replay(infile, freq, repeat):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="CC1101 OOK capture/replay")
+    ap = argparse.ArgumentParser(description="CC1101 OOK capture/replay (lgpio)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pc = sub.add_parser("capture")
@@ -197,3 +197,13 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# ---------------------------------------------------------------------------
+# If a KNOWN fixed-code replay is unreliable (captures fine, but the device
+# doesn't react on replay), it's almost always timing jitter in the busy-wait
+# loop under OS scheduling. Options, in order of effort:
+#   1. Run with higher priority:   sudo chrt -f 50 python3 subghz_capture_replay.py replay code.json
+#   2. Pin to one core:            sudo taskset -c 3 python3 ... (keeps core 3 free for the spin loop)
+#   3. Increase --repeat so at least one clean burst lands in the receiver window.
+# These are worth trying before concluding a device is rolling-code.
+# ---------------------------------------------------------------------------

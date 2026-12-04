@@ -22,10 +22,13 @@ systems. The goal is to measure and document, not to gain entry.
 
 ```bash
 sudo raspi-config                        # Interface Options -> enable SPI and I2C
-sudo apt install pigpio python3-pigpio
-sudo systemctl enable --now pigpiod
+sudo apt install python3-lgpio           # usually already present on Trixie
 pip3 install -r requirements.txt
 ```
+
+> **Do not install pigpio.** On Debian Trixie (the current Pi OS base) pigpio
+> isn't packaged and doesn't work with the kernel. The sub-GHz driver uses
+> `lgpio`, which ships with the OS and needs no daemon.
 
 ## Bring-up order (test one module at a time)
 

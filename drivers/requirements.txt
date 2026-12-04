@@ -1,15 +1,18 @@
-# Install on the Raspberry Pi (Pi OS, 64-bit):
+# Install on the Raspberry Pi (Pi OS / Debian Trixie or Bookworm):
 #   pip3 install -r requirements.txt
 #
-# System packages needed too (not pip):
-#   sudo raspi-config                      # enable SPI and I2C
-#   sudo apt install pigpio python3-pigpio # for sub-GHz timing
-#   sudo systemctl enable --now pigpiod    # start the pigpio daemon
+# System setup needed too (not pip):
+#   sudo raspi-config                  # enable SPI and I2C
+#   sudo apt install python3-lgpio     # usually already present on Trixie
+#
+# NOTE: do NOT install pigpio. It is not available on Debian Trixie and is not
+# needed - the sub-GHz driver uses lgpio, which ships with the OS.
 
 # PN532 NFC (I2C)
 adafruit-circuitpython-pn532
 adafruit-blinka
 
-# CC1101 sub-GHz (SPI) + timing
+# CC1101 sub-GHz (SPI). lgpio is provided by the OS package python3-lgpio;
+# it is listed here too in case you run in a venv.
 spidev
-pigpio
+lgpio
